@@ -1,22 +1,28 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
+import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { api, type MemberRosterRow } from '../../api/client'
+import { gatewayStrip } from '../../app-sdk/protocol/gatewayText'
 import { MEMBERS_ROSTER_QUERY_KEY } from '../../api/membersQuery'
 import { Btn } from '../../components/ui'
 import ErrorNotice from '../../components/ErrorNotice'
+import { fmtList } from '../../i18n/format'
 import { RowGroup } from './profileRow'
 
 /** The gateway's bounds (`member_starters.py`); it enforces them, this only words the hint. */
 const STARTER_MAX_COUNT = 4
 const STARTER_MAX_CHARS = 120
 
-/** One line the gateway left out: its 1-based place in the list sent, and why. */
-type LeftOutPlace = { place: number; reason: string }
+/**
+ * One line the gateway left out or cut: its 1-based place in the list sent, why, and for
+ * `dropped_characters` each character it took out, as a code point (`U+1FAE9`).
+ */
+type LeftOutPlace = { place: number; reason: string; characters?: unknown }
 /** The save's answer: the starters kept, and each line left out. */
 type StartersSaved = { warnings?: string[]; starters?: string[]; starters_left_out?: LeftOutPlace[] }
-/** A line the last save left out, as typed, with the gateway's reason code. */
-type LeftOutLine = { line: string; reason: string }
+/** A line the last save left out or cut, as typed, with the gateway's reason code. */
+type LeftOutLine = { line: string; reason: string; characters: string[] }
 
 /** The reasons the editor words; a line left out for any other one is listed without a reason. */
 const REASON_KEYS: Record<string, string> = {
@@ -24,10 +30,63 @@ const REASON_KEYS: Record<string, string> = {
   repeated: 'pages.membersPage.profile_starters_reason_repeated',
   over_limit: 'pages.membersPage.profile_starters_reason_over_limit',
   credential: 'pages.membersPage.profile_starters_reason_credential',
+  dropped_characters: 'pages.membersPage.profile_starters_reason_dropped_characters',
 }
 
-/** The lines the box holds as the gateway will receive them: trimmed, none blank. */
-const draftLines = (text: string) => text.split('\n').map((line) => line.trim()).filter(Boolean)
+/** The code points a left-out entry names; anything else the answer holds there is ignored. */
+const codePoints = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+
+/**
+ * A character the note names in words instead of drawing: one with no glyph of its own (a
+ * control, a surrogate, a default-ignorable code point such as a joiner, a noncharacter
+ * such as U+FFFF), a format character, which could reorder or hide the note's text (a
+ * bidi override; the few with a glyph, such as U+06DD, are named this way too), or a line
+ * or paragraph separator. A private-use character, and a code point this browser's
+ * Unicode table does not know yet, are drawn: the font may still have a glyph for them.
+ */
+const INVISIBLE = /^[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Noncharacter_Code_Point}]$/u
+
+/** The base a combining mark is shown on by itself: U+25CC DOTTED CIRCLE. */
+const DOTTED_CIRCLE = String.fromCodePoint(0x25cc)
+
+/**
+ * A typed line, or a code point the answer spells some other way, as the note quotes it:
+ * without format characters (a bidi override, a zero-width joiner) or lone surrogates,
+ * which the save took out too and which would reorder, hide or garble the note's own
+ * text, and with a combining mark it starts with on a dotted circle, so the mark does not
+ * join the text before it. The code points the save names still say they were there.
+ */
+const quoted = (line: string) => {
+  const text = line.replace(/[\p{Cf}\p{Cs}]/gu, '')
+  return /^\p{M}/u.test(text) ? DOTTED_CIRCLE + text : text
+}
+
+/**
+ * One character the save took out, as the note names it: the character itself beside its
+ * code point, a combining mark on a dotted circle (U+25CC) so it does not join the note's
+ * own text, or words that say it cannot be seen, which also name the block of tag
+ * characters (U+E0000..U+E007F) the save reports in one. A code point the answer spells
+ * some other way is shown as sent, quoted as a typed line is.
+ */
+const nameCharacter = (t: TFunction, code: string) => {
+  if (/^U\+[0-9A-F]{4,6}\.\.U\+[0-9A-F]{4,6}$/.test(code)) {
+    return t('pages.membersPage.profile_starters_dropped_invisible', { code })
+  }
+  const hex = /^U\+([0-9A-F]{4,6})$/.exec(code)?.[1]
+  const value = hex === undefined ? NaN : parseInt(hex, 16)
+  if (!(value <= 0x10ffff)) return quoted(code)
+  const character = String.fromCodePoint(value)
+  if (INVISIBLE.test(character)) return t('pages.membersPage.profile_starters_dropped_invisible', { code })
+  const shown = /^\p{M}$/u.test(character) ? DOTTED_CIRCLE + character : character
+  return t('pages.membersPage.profile_starters_dropped_character', { character: shown, code })
+}
+
+/**
+ * The lines the box holds as the gateway will receive them: trimmed as the gateway trims,
+ * none blank. `trim()` would also take U+FEFF, a format character the gateway names.
+ */
+const draftLines = (text: string) => text.split('\n').map(gatewayStrip).filter(Boolean)
 const joinedLines = (text: string) => draftLines(text).join('\n')
 
 /**
@@ -35,7 +94,7 @@ const joinedLines = (text: string) => draftLines(text).join('\n')
  * buttons. The gateway keeps what passes its bounds and names the place of each line it
  * left out and why, so a line that is too long or repeated never blocks the rest from
  * saving; the box then shows what was kept, and the note under Save says how many were
- * saved and gives each line that went its own reason.
+ * saved and gives each line that went, or lost characters, its own reason.
  */
 export default function CrewStartersGroup({ member, name, onDraftChange }: {
   member: MemberRosterRow
@@ -80,9 +139,9 @@ export default function CrewStartersGroup({ member, name, onDraftChange }: {
         setAcknowledged(kept.join('\n'))
       }
       setChangedElsewhere(false)
-      const lines = (result?.starters_left_out ?? []).flatMap(({ place, reason }) => {
+      const lines = (result?.starters_left_out ?? []).flatMap(({ place, reason, characters }) => {
         const line = sent[place - 1]
-        return typeof line === 'string' ? [{ line, reason }] : []
+        return typeof line === 'string' ? [{ line, reason, characters: codePoints(characters) }] : []
       })
       setLeftOut(lines.length > 0 ? { saved: kept?.length ?? 0, lines } : null)
     },
@@ -135,11 +194,11 @@ export default function CrewStartersGroup({ member, name, onDraftChange }: {
             <div className="text-[12.5px] leading-snug text-warn-text" role="status" data-testid="crew-profile-starters-left-out">
               <p>{t('pages.membersPage.profile_starters_left_out', { count: leftOut.saved })}</p>
               <ul className="mt-1 list-disc pl-5">
-                {leftOut.lines.map(({ line, reason }, index) => (
+                {leftOut.lines.map(({ line, reason, characters }, index) => (
                   <li key={index} className="break-words" data-testid="crew-profile-starters-left-out-line">
                     {REASON_KEYS[reason]
-                      ? t(REASON_KEYS[reason], { max: STARTER_MAX_COUNT, chars: STARTER_MAX_CHARS, line })
-                      : line}
+                      ? t(REASON_KEYS[reason], { max: STARTER_MAX_COUNT, chars: STARTER_MAX_CHARS, line: quoted(line), dropped: fmtList(characters.map((code) => nameCharacter(t, code))) })
+                      : quoted(line)}
                   </li>
                 ))}
               </ul>

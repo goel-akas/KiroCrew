@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import unicodedata
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -27,6 +28,18 @@ from kiro_crew.testing.synthetic_credentials import github_classic
 #: A secret the redactor removes (an AWS key ID is an identifier it keeps visible),
 #: built at run time so no source line carries a credential.
 SECRET = github_classic()
+#: How a save names the tag characters a starter lost: once, as their block.
+TAG_BLOCK = "U+E0000..U+E007F"
+
+
+def _unassigned_here() -> str:
+    """An emoji this Python's Unicode table does not have yet: U+1FAE9 (Unicode 16.0)
+    on 3.12 and 3.13, else the first code point past it the table leaves unassigned."""
+    return next(
+        chr(cp)
+        for cp in range(0x1FAE9, 0x2FFFE)
+        if unicodedata.category(chr(cp)) == "Cn" and (cp & 0xFFFE) != 0xFFFE
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -44,11 +57,63 @@ class TestCleanStarters:
 
     @pytest.mark.parametrize("raw", ["  What  is\nnew\ttoday?  ", "Plan\u200b my\x00 week\u202e"])
     def test_each_is_cleaned_exactly_as_a_display_name_is(self, raw):
-        assert clean_starters(["Summarize my inbox", raw]) == (
-            ["Summarize my inbox", clean_display_name(raw)],
-            [],
-            [],
+        kept = clean_starters(["Summarize my inbox", raw]).kept
+        assert kept == ["Summarize my inbox", clean_display_name(raw)]
+
+    def test_a_character_the_cleaner_takes_out_is_named_by_its_code_point(self):
+        """An emoji newer than this Python's Unicode table is unassigned here, so the
+        display name's cleaner takes it out; the owner is told which one went, from a
+        starter that saved and from one that held nothing else."""
+        emoji = _unassigned_here()
+        label = f"U+{ord(emoji):04X}"
+        raw = [f"{emoji} Help me sleep better", emoji, "a\u200db\u202ec\u200d", " What  is\nnew\t "]
+        kept, warnings, left_out = clean_starters(raw)
+        # The cleaner is unchanged: the characters still go, and so do bidi and ZWJ.
+        assert kept == ["Help me sleep better", "abc", "What is new"]
+        assert left_out == [
+            (1, "dropped_characters", (label,)),
+            (2, "dropped_characters", (label,)),
+            (3, "dropped_characters", ("U+200D", "U+202E")),
+        ]
+        assert warnings == [
+            f"starter 1 was kept without {label}",
+            f"starter 2 holds only {label} and was left out",
+            "starter 3 was kept without U+200D, U+202E",
+        ]
+
+    def test_a_starter_left_out_for_another_reason_keeps_that_reason(self):
+        """A repeat also names what the cleaning took out, since that can be what made it one."""
+        emoji = _unassigned_here()
+        code = f"U+{ord(emoji):04X}"
+        raw = ["\u200d", "x" * (STARTER_MAX_CHARS + 1) + "\u200d", "Hi", "Hi", f"{emoji} Hi"]
+        _, notes, left_out = clean_starters(raw, check_credentials=False)
+        assert left_out == [
+            (1, "dropped_characters", ("U+200D",)),
+            (2, "too_long"),
+            (4, "repeated"),
+            (5, "dropped_characters", (code,)),
+            (5, "repeated"),
+        ]
+        assert notes[-1] == f"starter 5 repeats an earlier starter without {code} and was left out"
+
+    def test_a_line_past_the_limit_or_shaped_like_a_credential_names_no_characters(self):
+        """A line past the fourth goes whatever it holds, and a credential-shaped one is
+        named by its place and reason alone so nothing it held reaches a log: neither
+        names the characters taken out of it, as a line that is too long does not."""
+        raw = ["a", "b", "c", "d", "e\u200d", f"use key {SECRET}\u200d"]
+        _, _, left_out = clean_starters(raw)
+        assert left_out == [(5, "over_limit"), (6, "credential")]
+
+    def test_tag_characters_are_named_once_as_their_block(self):
+        """Tag characters copy printable ASCII, so naming each in typed order would spell
+        what they held: a flag's tags are named once, as their block."""
+        tags = "".join(chr(0xE0000 + ord(letter)) for letter in "gbsct") + "\U000e007f"
+        kept, notes, left_out = clean_starters(
+            [f"\U0001f3f4{tags} Scotland"], check_credentials=False
         )
+        assert kept == ["\U0001f3f4 Scotland"]
+        assert left_out == [(1, "dropped_characters", (TAG_BLOCK,))]
+        assert notes == [f"starter 1 was kept without {TAG_BLOCK}"]
 
     def test_the_cleaner_is_the_display_names_own_from_its_light_home(self):
         """The config load cleans starters, so the rule lives where a load can import it
@@ -214,6 +279,20 @@ class TestUpdateEndpoint:
         assert result["starters_left_out"] == [
             {"place": 2, "reason": "too_long"},
             {"place": 3, "reason": "not_text"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_save_names_each_character_it_took_out(self, seeded_agent):
+        emoji = _unassigned_here()
+        body = {"starters": [f"{emoji} Help me sleep better", "Plan"]}
+        async with TestClient(TestServer(_crud_app())) as client:
+            result = await _put(client, seeded_agent, body)
+        assert KiroCrewConfig.load().agents[seeded_agent].starters == [
+            "Help me sleep better",
+            "Plan",
+        ]
+        assert result["starters_left_out"] == [
+            {"place": 1, "reason": "dropped_characters", "characters": [f"U+{ord(emoji):04X}"]}
         ]
 
     @pytest.mark.asyncio

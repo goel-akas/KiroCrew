@@ -45,6 +45,14 @@ describe('the Bot profile starters box', () => {
     await waitFor(() => expect(update).toHaveBeenCalledWith('radar', { starters: ['Plan my week', 'Summarize'] }))
   })
 
+  it('trims each line as the gateway does: a byte-order mark stays for it to name, and a line it reads as blank is not sent', async () => {
+    renderGroup([])
+    // U+001C and U+0085 are whitespace to the gateway, so a line of them is blank and not sent.
+    fireEvent.change(screen.getByTestId('crew-profile-starters-input'), { target: { value: '\uFEFFHelp me sleep better \n\uFEFF\n \t \n\x1c\u0085' } })
+    fireEvent.click(screen.getByTestId('crew-profile-starters-save'))
+    await waitFor(() => expect(update).toHaveBeenCalledWith('radar', { starters: ['\uFEFFHelp me sleep better', '\uFEFF'] }))
+  })
+
   it('after a partial save shows only what was kept, says so first, and gives each line left out its reason', async () => {
     // The kept set equals the saved one, so no roster change can reset the box.
     update.mockResolvedValue({
@@ -62,7 +70,7 @@ describe('the Bot profile starters box', () => {
     expect(box).toHaveValue('Plan my week\nSummarize my inbox')
     expect(screen.getByTestId('crew-profile-starters-save')).toBeDisabled()
     // What happened comes first; the rule list is gone.
-    expect(within(note).getByRole('paragraph')).toHaveTextContent(/^Saved 2 starters\. Each line left out is listed with its reason\.$/)
+    expect(within(note).getByRole('paragraph')).toHaveTextContent(/^Saved 2 starters\. Each line left out, or with characters removed, is listed with its reason\.$/)
     expect(note).not.toHaveTextContent(/Not saved/)
     expect(within(note).getAllByTestId('crew-profile-starters-left-out-line').map((li) => li.textContent))
       .toEqual([
@@ -80,8 +88,92 @@ describe('the Bot profile starters box', () => {
     fireEvent.change(screen.getByTestId('crew-profile-starters-input'), { target: { value: 'Plan my week\nOdd one' } })
     fireEvent.click(screen.getByTestId('crew-profile-starters-save'))
     const note = await screen.findByTestId('crew-profile-starters-left-out')
-    expect(within(note).getByRole('paragraph')).toHaveTextContent(/^Saved 1 starter\. Each line left out is listed with its reason\.$/)
+    expect(within(note).getByRole('paragraph')).toHaveTextContent(/^Saved 1 starter\. Each line left out, or with characters removed, is listed with its reason\.$/)
     expect(within(note).getAllByTestId('crew-profile-starters-left-out-line').map((li) => li.textContent)).toEqual(['Odd one'])
+  })
+
+  it('names each character a save took out beside its code point, or as invisible, from a line that saved and from one that held nothing else', async () => {
+    update.mockResolvedValue({
+      ok: true,
+      starters: ['Help me sleep better', 'Plan my week'],
+      starters_left_out: [
+        { place: 1, reason: 'dropped_characters', characters: ['U+1FAE9'] },
+        { place: 2, reason: 'dropped_characters', characters: ['U+202E'] },
+        { place: 3, reason: 'dropped_characters', characters: ['U+1FAC6', 'U+200D'] },
+      ],
+    })
+    renderGroup([])
+    const box = screen.getByTestId('crew-profile-starters-input')
+    fireEvent.change(box, { target: { value: '\u{1FAE9} Help me sleep better\nPlan\u202e my week\n\u{1FAC6}\u200d' } })
+    fireEvent.click(screen.getByTestId('crew-profile-starters-save'))
+    const note = await screen.findByTestId('crew-profile-starters-left-out')
+    expect(box).toHaveValue('Help me sleep better\nPlan my week')
+    expect(within(note).getByRole('paragraph')).toHaveTextContent(/^Saved 2 starters\. Each line left out, or with characters removed, is listed with its reason\.$/)
+    // An emoji is shown beside its code point; the bidi override and the joiner are named in
+    // words, never drawn into the note.
+    expect(within(note).getAllByTestId('crew-profile-starters-left-out-line').map((li) => li.textContent))
+      .toEqual([
+        'Removed \u{1FAE9} (U+1FAE9): \u{1FAE9} Help me sleep better',
+        'Removed an invisible character (U+202E): Plan my week',
+        'Removed \u{1FAC6} (U+1FAC6) and an invisible character (U+200D): \u{1FAC6}',
+      ])
+  })
+
+  it('shows a removed character it cannot read as the answer spelled it', async () => {
+    update.mockResolvedValue({
+      ok: true,
+      starters: ['Plan my week'],
+      starters_left_out: [{ place: 2, reason: 'dropped_characters', characters: ['U+110000'] }],
+    })
+    renderGroup([])
+    fireEvent.change(screen.getByTestId('crew-profile-starters-input'), { target: { value: 'Plan my week\nOdd one' } })
+    fireEvent.click(screen.getByTestId('crew-profile-starters-save'))
+    const note = await screen.findByTestId('crew-profile-starters-left-out')
+    expect(within(note).getAllByTestId('crew-profile-starters-left-out-line').map((li) => li.textContent)).toEqual(['Removed U+110000: Odd one'])
+  })
+
+  it('names a character that draws as nothing in words, puts a lone mark on a dotted circle, and quotes without format characters or lone surrogates', async () => {
+    // U+0301 stands in for a combining mark newer than the gateway's Unicode table (such as
+    // U+0897), which the gateway drops as unassigned and the browser knows as a mark.
+    update.mockResolvedValue({
+      ok: true,
+      starters: ['Rest well', 'Sleep now', 'Cafe', 'Odd one'],
+      starters_left_out: [
+        { place: 1, reason: 'dropped_characters', characters: ['U+FFFF'] },
+        { place: 2, reason: 'dropped_characters', characters: ['U+2065'] },
+        { place: 3, reason: 'dropped_characters', characters: ['U+0301'] },
+        { place: 4, reason: 'dropped_characters', characters: ['\u202eu+d800'] },
+      ],
+    })
+    renderGroup([])
+    fireEvent.change(screen.getByTestId('crew-profile-starters-input'), {
+      target: { value: 'Rest\uffff well\nSleep\u2065 now\n\u0301Cafe\nOdd\ud800 one' },
+    })
+    fireEvent.click(screen.getByTestId('crew-profile-starters-save'))
+    const note = await screen.findByTestId('crew-profile-starters-left-out')
+    expect(within(note).getAllByTestId('crew-profile-starters-left-out-line').map((li) => li.textContent)).toEqual([
+      'Removed an invisible character (U+FFFF): Rest\uffff well',
+      'Removed an invisible character (U+2065): Sleep\u2065 now',
+      'Removed \u25cc\u0301 (U+0301): \u25cc\u0301Cafe',
+      'Removed u+d800: Odd one',
+    ])
+  })
+
+  it('names the tag characters a flag lost once, as their block', async () => {
+    update.mockResolvedValue({
+      ok: true,
+      starters: ['\u{1F3F4} Plan a trip'],
+      starters_left_out: [{ place: 1, reason: 'dropped_characters', characters: ['U+E0000..U+E007F'] }],
+    })
+    renderGroup([])
+    fireEvent.change(screen.getByTestId('crew-profile-starters-input'), {
+      target: { value: '\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F} Plan a trip' },
+    })
+    fireEvent.click(screen.getByTestId('crew-profile-starters-save'))
+    const note = await screen.findByTestId('crew-profile-starters-left-out')
+    expect(within(note).getAllByTestId('crew-profile-starters-left-out-line').map((li) => li.textContent)).toEqual([
+      'Removed an invisible character (U+E0000..U+E007F): \u{1F3F4} Plan a trip',
+    ])
   })
 
   it('says nothing was left out when the save kept every line', async () => {

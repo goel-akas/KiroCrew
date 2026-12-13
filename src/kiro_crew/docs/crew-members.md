@@ -373,9 +373,19 @@ it, and a Bot with none shows the empty chat as before.
 
 Each starter is one line of at most 120 characters. A line that is blank, too
 long, repeated, past the fourth, or shaped like a credential is left out, and
-the rest are saved. After the save the box shows only the saved starters, and a
-note under **Save** says how many were saved and lists each line that was left
-out with its reason.
+the rest are saved. A character a starter cannot keep, such as a non-whitespace
+control character, a zero-width joiner or an emoji newer than the Unicode
+version Kiro Crew's Python knows, is taken out of its line. After the save the
+box shows only the saved starters, and a note under **Save** says how many were
+saved and lists each line that was left out, or had characters taken out, with
+its reason. For a line saved without some characters, one that held nothing
+else, or one that repeats an earlier starter once they are gone, the note names
+each removed character, shown beside its code point, such as U+1FAE9, or, when
+it is one the note does not draw, such as a joiner or a bidi override, as an
+invisible character. The tag characters of a flag such as Scotland's are named
+once, as their block (U+E0000..U+E007F), so they never spell out what they held.
+A line left out as too long, past the fourth or shaped like a credential is
+named by that reason alone.
 In `config.json` the same list is `agents.<name>.starters`, and a value there
 that is not a list of text is ignored with a warning in the log. A Bot cannot
 change its own starters, and a `.kirobot` file does not carry them.
