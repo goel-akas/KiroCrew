@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { MoreHorizontal, Check, Clock, Pause, Play, MessageSquare, Folder, FolderPlus } from 'lucide-react'
+import { MoreHorizontal, Check, Clock, Pause, Play, MessageSquare, Folder, FolderPlus, Trash2 } from 'lucide-react'
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
   DropdownMenuSub, DropdownMenuSubTrigger, DropdownMenuSubContent,
@@ -12,20 +12,17 @@ import { i18nT } from '../i18n/t'
 /**
  * Overflow menu for a job row's secondary actions.
  *
- * The row used to carry SIX controls (Strict, Run/Cancel, View/Continue,
- * Pause/Resume, Move-to-folder, Delete) in a 210px cell. They did not fit — the
- * column was clipped under the old wrapping layout and pushed clean off the
- * horizontal scroll area once cells stopped wrapping. Only the two the user acts
- * on per-glance stay in the row (Run/Cancel, Delete); the rest live here.
- *
- * `Delete` deliberately does NOT move in: it is an arm→Confirm state machine on
- * the row button itself, and a menu that closes on select cannot host the armed
- * state. Folder moves are a SUBMENU rather than a reuse of `CronJobMoveMenu`,
- * which is a standalone dropdown and cannot nest.
+ * Only the action the user takes per glance stays in the row (Run, or Cancel
+ * while a run is in flight); the rest live here. Delete is the last item, set
+ * apart in the danger colour: a red Delete on every row would draw a red
+ * stripe down the page. The menu closes on select, so the caller confirms the delete in a
+ * dialog (`onDelete`), never with an armed second click. Folder moves are a
+ * SUBMENU rather than a reuse of `CronJobMoveMenu`, which is a standalone
+ * dropdown and cannot nest.
  */
 export default function CronRowActions({
   job, folders, running, cancelling, onRun, onCancelRun, onOpenInChat, onToggleEnabled,
-  onToggleStrict, onMove, onNewFolder,
+  onToggleStrict, onMove, onNewFolder, deleting, onDelete,
 }: {
   job: CronJob
   folders: CronFolder[]
@@ -38,6 +35,10 @@ export default function CronRowActions({
   onToggleStrict: () => void
   onMove: (folderId: string) => void
   onNewFolder: (moveTo?: boolean) => Promise<string | undefined> | void
+  /** True while this job's delete is in flight. */
+  deleting: boolean
+  /** Asks the user to confirm, then deletes the job. */
+  onDelete: () => void
 }) {
   const [open, setOpen] = useState(false)
   const sortedFolders = [...folders].sort((a, b) => a.order - b.order)
@@ -136,6 +137,13 @@ export default function CronRowActions({
             </DropdownMenuItem>
           </DropdownMenuSubContent>
         </DropdownMenuSub>
+
+        <DropdownMenuSeparator />
+
+        <DropdownMenuItem disabled={deleting} onSelect={onDelete}>
+          <Trash2 size={13} className="shrink-0 text-danger" />
+          <span className="text-danger">{i18nT('pages.schedulePage.delete')}</span>
+        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   )
