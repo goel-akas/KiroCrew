@@ -7554,10 +7554,15 @@ folder still exists) answers 400 `name_too_long` with an error naming the refuse
 path's length, is audited as `rejected` with `reason:name_too_long:<length>`, and
 removes the request's earlier files, on the buffered and the streamed media path
 alike. Every other write failure keeps its existing handling.
-An Apple iWork name (`.key`, `.pages`, `.numbers`) stays refused, since nothing
-here reads that closed format, but the 400 `unsupported_file_type` error from
-both `POST /api/upload/file` and `POST /api/directory-upload` names the
-File > Export To copy (PowerPoint, Word, Excel or PDF) that does upload.
+Both `POST /api/upload/file` and `POST /api/directory-upload` accept any file
+type, extensionless names included (#53028). An upload is stored as sent with no
+exec bit; a chat upload is owner-only (`0o600`) in the uploads folder, and a
+Files-panel upload passes the sensitive-destination gate and an `O_EXCL` create
+that never replaces a file. Only a known binary extension (images, the media
+containers in `_ALLOWED_VIDEO_EXT` and `_ALLOWED_AUDIO_EXT`, the Office and zip
+types) has its signature checked; any other type, `.mkv` and Apple iWork
+included, takes the plain-file path under the general size cap. The composer's
+general file picker sets no type filter; its image-only picker keeps one.
 
 The composer sends a set of files as one upload request per file, each with its
 own AbortController, Send hold and entry in the `composerSendHolds` registry (which
