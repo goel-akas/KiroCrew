@@ -16,29 +16,29 @@ for the screencast and for takeover input. Every reply and event on such a sessi
 delivered to the attacher's callback and NEVER to a daemon client, so frames do not
 enter Harness's shared event buffer (``drain_events`` empties it on every read).
 
-Why a tab ledger: the relay records a target the moment the daemon's
-``Target.createTarget`` returns, whether or not the page then loads, so session end
-can close exactly the tabs the agent opened and never the person's. Each such target
-also gets a relay-owned session with focus emulation on: without it a tab behind
-another tab paints no frames and Harness's input calls on it hang. The
-``set_appearance`` and ``resize`` ops send their overrides on that same session
-(:meth:`CdpRelay.emulate`), so a reset reaches the session that set them. The
-sign-in guard (``browser_harness.sign_in_guard``) intercepts on it too, through
-:attr:`CdpRelay.on_tab_adopted` and :attr:`CdpRelay.on_tab_event`; while it is on,
-the daemon hears of a new tab only once that session holds the interception.
+Why the gateway opens every agent tab: chats browse at the same time, each in a
+window of its own (``browser_harness.windows``), and the daemon sends every
+``Target.createTarget`` on this one connection, where nothing says which chat it is
+for. So the relay answers a daemon client's create with a CDP error
+(:data:`CREATE_REFUSED_TEXT`) and sends nothing upstream, and an agent tab is opened
+by :meth:`CdpRelay.open_agent_tab` alone, which names the chat's browser context
+and a new window on the create itself. Under ``browser.isolation: per_session`` each
+chat browses in its own context (``browser_harness.session_contexts``); the ledger
+remembers which context each tab opened in (:meth:`CdpRelay.context_of`), so a chat
+whose isolation setting flipped is never shown, or kept on, a tab from the other
+side. The contexts live on the connection: Chrome disposes them when it closes
+(``disposeOnDetach``), and a new relay starts with none.
 
-Why a create context: under ``browser.isolation: per_session`` each chat browses in
-its own browser context (``browser_harness.session_contexts``), and the relay puts
-:attr:`CdpRelay.create_context` on every ``Target.createTarget`` the daemon sends
-that names none, so a tab the daemon opens for that chat (its first tab, a
-``tabs new``) lands in that chat's context, and the ledger remembers which context
-each tab opened in (:meth:`CdpRelay.context_of`) so a chat whose isolation setting
-flipped is never shown, or kept on, a tab from the other side. ``create_context`` is
-one field for the whole relay: it is right only because browser ops run one at a
-time (``browser_ops._OP_LOCK``), each setting it at its bind and clearing it when
-it ends, so a tab the daemon opens while an op runs is that op's chat's. The
-contexts live on the connection: Chrome disposes them when it closes (``disposeOnDetach``), and a
-new relay starts with none.
+Why a tab ledger: the relay records a tab the moment it opens it, whether or not the
+page then loads, so session end can close exactly the tabs the agent opened and never
+the person's. Each such target also gets a relay-owned session with focus emulation
+on: without it a tab behind another tab paints no frames and Harness's input calls on
+it hang. The ``set_appearance`` and ``resize`` ops send their overrides on that same
+session (:meth:`CdpRelay.emulate`), so a reset reaches the session that set them. The
+sign-in guard (``browser_harness.sign_in_guard``) intercepts on it too, through
+:attr:`CdpRelay.on_tab_adopted` and :attr:`CdpRelay.on_tab_event`;
+:meth:`CdpRelay.open_agent_tab` returns only once that session holds the
+interception, so the tab's first navigation is covered.
 
 Why popups join the ledger: a page the agent's tab opens itself (``window.open``,
 ``target=_blank``, a "Sign in with ..." window) is created by the page, not by the
@@ -268,8 +268,8 @@ class CdpRelay:
         self.url = ""
         self.ws_url = ""
         self.upstream_url = ""
-        #: Called with each target id the daemon creates, as soon as the create
-        #: returns. The stream lane hooks its screencast here.
+        #: Called with each agent tab the relay opens or ledgers as a popup, as soon
+        #: as it is known. The stream lane hooks its screencast here.
         self.on_target_created: Callable[[str], Awaitable[None]] | None = None
         #: Called once when the upstream connection closes for any reason.
         self.on_upstream_closed: Callable[[], Awaitable[None]] | None = None
@@ -296,9 +296,6 @@ class CdpRelay:
         self._clients: set[web.WebSocketResponse] = set()
         self._down_ids = itertools.count(1)
         self._routes: dict[int, tuple[web.WebSocketResponse, Any]] = {}
-        #: Daemon ``Target.createTarget`` calls in flight, by relay id -> the browser
-        #: context the tab was asked to open in ("" is the default context).
-        self._create_calls: dict[int, str] = {}
         self._ids = itertools.count(RELAY_ID_BASE)
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._own_sessions: dict[str, EventCallback] = {}
@@ -318,11 +315,10 @@ class CdpRelay:
         self._agent_targets: list[str] = []
         #: Ledgered target -> the browser context it opened in ("" is the default).
         self._target_contexts: dict[str, str] = {}
+        #: Agent tab -> the caller it was opened for (:meth:`open_tag`).
+        self._open_tags: dict[str, str] = {}
         #: Session key -> the browser context its tabs open in (per-chat isolation).
         self._session_contexts: dict[str, str] = {}
-        #: The browser context a daemon ``Target.createTarget`` opens its tab in;
-        #: empty is the default context.
-        self.create_context = ""
 
         #: Popup target -> the agent target that opened it (see the module doc).
         self._openers: dict[str, str] = {}
@@ -529,7 +525,7 @@ class CdpRelay:
     # ── the tab ledger ──
 
     def agent_targets(self) -> list[str]:
-        """Targets the daemon created, in creation order, still believed open."""
+        """Agent tabs (opened or ledgered as popups), in creation order, still believed open."""
         return list(self._agent_targets)
 
     def context_of(self, target_id: str) -> str:
@@ -544,8 +540,13 @@ class CdpRelay:
         """
         return self._openers.get(target_id, "")
 
+    def open_tag(self, target_id: str) -> str:
+        """The caller :meth:`open_agent_tab` opened *target_id* for, or ``""``."""
+        return self._open_tags.get(target_id, "")
+
     def forget_target(self, target_id: str) -> None:
         """Drop *target_id* from the ledger (the stream lane saw it destroyed)."""
+        self._open_tags.pop(target_id, None)
         if target_id in self._agent_targets:
             self._agent_targets.remove(target_id)
         self._adopted.pop(target_id, None)
@@ -588,6 +589,34 @@ class CdpRelay:
             await self.send("Target.disposeBrowserContext", {"browserContextId": context})
         except Exception:  # noqa: BLE001 - a context already gone with its connection
             logger.debug("relay: disposing the context of %s failed", key, exc_info=True)
+
+    async def open_agent_tab(self, context: str = "", tag: str = "") -> str:
+        """Open one blank agent tab in a window of its own, in *context*; its target id.
+
+        The ONE way an agent tab is opened (``windows.open_tab``): the daemon's own
+        creates are refused (see the module doc). The tab joins the ledger, in
+        *context* (``""`` is the default one), and the relay's own session holds it
+        before this returns, so the sign-in guard's interception covers its first
+        navigation. *tag* names the caller the tab is for (:meth:`open_tag`), known
+        before the tab is adopted, so a guard that runs on adoption gives it that
+        caller's op and no other chat's. ``background`` keeps the new window from
+        taking the person's focus.
+        """
+        params: dict[str, Any] = {"url": "about:blank", "newWindow": True, "background": True}
+        if context:
+            params["browserContextId"] = context
+        created = await self.send("Target.createTarget", params)
+        target_id = created.get("targetId")
+        if not isinstance(target_id, str) or not target_id:
+            raise CdpError("Target.createTarget", {"message": "the reply named no target"})
+        if tag:
+            self._open_tags[target_id] = tag
+        await self._record_agent_target(target_id, context)
+        adopting = self._adopting.get(target_id)
+        if adopting is not None:
+            # Not ``shield``: a close cancels the adoption, and that is a closed relay.
+            await asyncio.wait([adopting])
+        return target_id
 
     async def close_agent_targets(self, targets: Collection[str] | None = None) -> None:
         """Close every ledgered tab, or only the ledgered ones in *targets* (one chat's).
@@ -741,17 +770,15 @@ class CdpRelay:
         if msg.get("method") == "Target.setDiscoverTargets":
             self._client_discovers = bool((msg.get("params") or {}).get("discover"))
         if "id" in msg:
+            if msg.get("method") == "Target.createTarget":
+                # Only the gateway opens an agent tab (:meth:`open_agent_tab`), in the
+                # context and window of the chat that asked. A create the daemon sends
+                # (a fresh owner's blank tab, a raw ``cdp``) cannot say which chat it
+                # is for, so it would land in a context no chat asked for.
+                await _reply_error(ws, msg["id"], CREATE_REFUSED_TEXT)
+                return
             gid = next(self._down_ids)
             self._routes[gid] = (ws, msg["id"])
-            if msg.get("method") == "Target.createTarget":
-                params = msg.setdefault("params", {})
-                if isinstance(params, dict):
-                    if self.create_context:
-                        params.setdefault("browserContextId", self.create_context)
-                    context = params.get("browserContextId")
-                    self._create_calls[gid] = context if isinstance(context, str) else ""
-                else:
-                    self._create_calls[gid] = ""
             msg["id"] = gid
             raw = json.dumps(msg)
         if self._up is None or self._closed:
@@ -862,30 +889,7 @@ class CdpRelay:
         self.forwarded_down += 1
 
     async def _route_reply(self, gid: int, msg: dict[str, Any]) -> None:
-        route = self._routes.pop(gid, None)
-        if gid in self._create_calls:
-            context = self._create_calls.pop(gid)
-            tid = (msg.get("result") or {}).get("targetId")
-            if isinstance(tid, str) and tid:
-                await self._record_agent_target(tid, context)
-                if self.on_tab_adopted is not None:
-                    # Off the reader task: the adoption's own replies come through it.
-                    self._spawn_callback(
-                        self._reply_once_adopted(tid, route, msg), "cdp-relay-adopted-reply"
-                    )
-                    return
-        await self._deliver_reply(route, msg)
-
-    async def _reply_once_adopted(
-        self, target_id: str, route: tuple[web.WebSocketResponse, Any] | None, msg: dict[str, Any]
-    ) -> None:
-        """The sign-in guard is on: the tab's interception lands before the daemon
-        hears of the tab, so its first navigate is covered."""
-        task = self._adopting.get(target_id)
-        if task is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.shield(task)
-        await self._deliver_reply(route, msg)
+        await self._deliver_reply(self._routes.pop(gid, None), msg)
 
     async def _deliver_reply(
         self, route: tuple[web.WebSocketResponse, Any] | None, msg: dict[str, Any]
@@ -952,6 +956,18 @@ class CdpRelay:
             if not fut.done():
                 fut.set_exception(exc)
         self._pending.clear()
+
+
+#: The CDP error a daemon client's ``Target.createTarget`` is answered with.
+CREATE_REFUSED_TEXT = "tabs are opened by the gateway, in the window of the chat that asks"
+
+
+async def _reply_error(ws: web.WebSocketResponse, request_id: Any, message: str) -> None:
+    """Answer one daemon request with a CDP error, sending nothing upstream."""
+    with contextlib.suppress(Exception):  # a gone client is dropped on its own loop
+        await ws.send_str(
+            json.dumps({"id": request_id, "error": {"code": -32000, "message": message}})
+        )
 
 
 async def _connect_ws(upstream_ws_url: str) -> _WsUpstream:

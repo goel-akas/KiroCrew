@@ -154,8 +154,9 @@ class LiveSession:
     #: The card's turn folded (:meth:`LiveHub._fold`); cleared by the next turn.
     ended: bool = False
     #: The agent tab this session's ops run on, and every tab it has owned. The op
-    #: route binds before each op (``browser_ops._bind_target``), so two chats never
-    #: drive one daemon tab and a takeover in one chat fences exactly that chat's tab.
+    #: route binds before each op (``browser_ops._bind_target``) in the chat's own
+    #: window (``browser_harness.windows``), so two chats never drive one tab and a
+    #: takeover in one chat fences exactly that chat's tab.
     target_id: str = ""
     targets: set[str] = field(default_factory=set)
     #: The browser context the last bind put this session in ("" is the default):
@@ -183,6 +184,9 @@ class LiveSession:
     #: whole of bind + op, taken by :meth:`LiveHub.claim` so a takeover lands
     #: between ops, never inside one.
     op_fence: asyncio.Lock = field(default_factory=asyncio.Lock)
+    #: Set by :meth:`LiveHub.window_closing` under the fence, cleared by the next
+    #: :meth:`LiveHub.bind_target`: a claim that waited on the fence is refused.
+    window_gone: bool = False
     #: The op running under the fence right now, so a claim can cancel it.
     op_task: asyncio.Task[Any] | None = None
     #: Set by :meth:`LiveHub.claim` before it cancels ``op_task``: the route reads it
@@ -991,6 +995,13 @@ class LiveHub:
         sess = self._session(session_key)
         sess.target_id = str(target_id)
         sess.targets.add(sess.target_id)
+        sess.window_gone = False
+
+    def window_closing(self, session_key: str) -> None:
+        """This session's window is being closed, under its op fence: no claim lands."""
+        sess = self._sessions.get(session_key)
+        if sess is not None:
+            sess.window_gone = True
 
     def context_of(self, session_key: str) -> str:
         """The browser context the last bind put this session in; ``""`` is the default."""
@@ -1257,6 +1268,11 @@ class LiveHub:
             task.cancel()
         async with sess.op_fence:
             pass
+        if sess.window_gone:
+            # Its window closed while this waited on the fence: no tab to take.
+            sess.lock.release()
+            sess.released.set()
+            raise LookupError("turn_over")
         if not sess.lock.held():
             return True
         if sess.state not in ("", STATE_LIVE, STATE_IN_CONTROL):
@@ -1515,7 +1531,7 @@ class LiveHub:
 
         Fenced like a claim: under the session's op fence, so it never lands inside
         an op. It moves no daemon tab and runs no op, so it does not take the
-        gateway-wide op lock. Refuses a tab another session owns, and a tab the
+        chat window's lock. Refuses a tab another session owns, and a tab the
         relay does not list (``tab_gone``, published as ``tab: closed``).
         """
         sess = self._sessions.get(session_key)

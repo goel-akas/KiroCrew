@@ -40,7 +40,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from kiro_crew.apps import browser_sites
-from kiro_crew.browser_harness import media, recipes
+from kiro_crew.browser_harness import media, recipes, windows
 from kiro_crew.browser_harness.budgets import OP_TIMEOUT_S
 from kiro_crew.browser_harness.governance import DASHBOARD_SURFACE_KEY
 from kiro_crew.browser_harness.live_hub import get_live_hub
@@ -157,7 +157,7 @@ async def _run_watch_recipes(ctx: Any, app: str, watching: tuple[Any, ...]) -> N
 
 
 async def _recipes_tick(state: Any, hub: Any, key: str, supervisor: Any, app: str) -> None:
-    """Run currently approved watch recipes on *key*'s own tab under the op lock."""
+    """Run currently approved watch recipes on *key*'s own tab under its window's lock."""
     if browser_ops.slot_app(state, key) != app:
         return
     watching = await asyncio.to_thread(_watch_recipes, app)
@@ -202,11 +202,12 @@ async def _tick(
     supervisor = browser_media._running_supervisor()
     if supervisor is None or not hub.target_of(key):
         return {"ok": False, "code": "no_tab"}
-    if hub.in_control(key) or browser_ops._OP_LOCK.locked() or browser_media._MEDIA_GATE.locked():
+    lock = windows.window_lock(key)
+    if hub.in_control(key) or lock.locked() or browser_media.media_gate(key).locked():
         return None
     try:
         # Bounded: a lock just released may still hand itself to a woken waiter.
-        await asyncio.wait_for(browser_ops._OP_LOCK.acquire(), _ACQUIRE_S)
+        await asyncio.wait_for(lock.acquire(), _ACQUIRE_S)
     except asyncio.TimeoutError:
         return None
     try:
@@ -217,6 +218,9 @@ async def _tick(
             # A watch recipe runs only while media plays: never on a paused or
             # ended element, nor on a page with none, so it cannot resume one.
             playing = result.get("ok") and not result.get("paused") and not result.get("ended")
+            if playing:
+                # Media still playing is the window in use: its idle timer waits.
+                windows.touch(key)
             if watching and playing:
                 # Its own budget, and its own failure: a recipe that cannot run
                 # must not cost the app its ending event.
@@ -228,7 +232,7 @@ async def _tick(
                     logger.debug("media watch recipe failed: %s", type(exc).__name__)
             return result
     finally:
-        browser_ops._OP_LOCK.release()
+        lock.release()
 
 
 async def _watch(state: Any, key: str) -> None:
