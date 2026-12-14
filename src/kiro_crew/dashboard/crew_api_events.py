@@ -360,13 +360,18 @@ async def close_event_waits(app: web.Application) -> None:
     one is still pending at its bound, the markers stay: the next gateway answers the
     instance streams' readers ``410 resync_required`` rather than let a finished turn
     go unseen. They stay too while a grant that missed a turn during a grant-record
-    outage cannot yet be marked (``lose_missed_grant_lines``).
+    outage cannot yet be marked (``lose_missed_grant_lines``), and when the chat
+    list's book cannot be kept (``crew_api_chat_list_events.save_book``).
     """
+    from kiro_crew.dashboard.crew_api_chat_list_events import save_book
+    from kiro_crew.dashboard.crew_api_chat_list_events import stop as stop_chat_list_events
     from kiro_crew.dashboard.crew_api_chat_turn_events import (
         drain_chat_turn_writes,
         lose_missed_grant_lines,
     )
 
+    # Nothing more is published once shutdown begins; the book below holds the rest.
+    stop_chat_list_events(app.get("state"))
     store: ConversationStore = app[CONVERSATIONS_KEY]
     store.events.close()
     try:
@@ -386,6 +391,10 @@ async def close_event_waits(app: web.Application) -> None:
     instance.close()
     if not settled:
         logger.warning("Crew API instance stream markers kept: a grant is owed a resync")
+        return
+    # The chat list's book, which the next gateway compares its first list with.
+    if not await asyncio.to_thread(save_book, app.get("state")):
+        logger.warning("Crew API instance stream markers kept: the chat list book is unwritten")
         return
     await asyncio.to_thread(instance.closed_cleanly)
 

@@ -7,15 +7,17 @@ kept as one stream per reader, each numbered from 1 on its own, in the files of 
 conversation's stream (``crew_api_event_records``): ``instance/<reader>.jsonl`` under
 the ``crew-api-events`` member records, which no sandbox can read or write. A reader
 is the machine owner (:data:`OWNER_STREAM`), who sees every instance event, or a grant
-(its ``grt_`` id), who sees only the events written to it. A grant's stream holds
-``chat.turn.completed`` alone so far, for the chats its chat list shows
-(``crew_api_chat_turn_events``); the other events are written to the owner's stream
-only. Writing an event to each stream that may see it, each with its own ``seq``, is
+(its ``grt_`` id), who sees only the events written to it. A grant's stream holds the
+chat events alone so far, for the chats its chat list shows: ``chat.turn.completed``
+(``crew_api_chat_turn_events``) and ``chat.created``, ``chat.updated``, ``chat.closed``
+and ``chat.turn.started`` (``crew_api_chat_list_events``); the other events are
+written to the owner's stream only. Writing an event to each stream that may see it, each with its own ``seq``, is
 what keeps a grant from learning from its numbers or its lines that another grant,
 another grant's conversation or a chat it may not list exists.
 
 An event holds ids only: a conversation's id, a grant's id, or a chat's ``chat_`` id
-with its turn number and result word. No title, metadata, model or app name, so no
+with its turn number and result word, or the names of the row fields that changed and
+its status word. No title, metadata, model or app name, so no
 text a person or an app wrote reaches the stream.
 
 An instance event reports a change another record holds (a conversation record, the
@@ -126,10 +128,30 @@ CONVERSATION_DELETED: Final = "conversation.deleted"
 GRANT_REVOKED: Final = "grant.revoked"
 #: ``turn_end_event.CHAT_TURN_COMPLETED``, written by ``crew_api_chat_turn_events``.
 CHAT_TURN_COMPLETED: Final = "chat.turn.completed"
+#: The chat list's events, written by ``crew_api_chat_list_events``.
+CHAT_CREATED: Final = "chat.created"
+CHAT_UPDATED: Final = "chat.updated"
+CHAT_CLOSED: Final = "chat.closed"
+CHAT_TURN_STARTED: Final = "chat.turn.started"
 #: The event types the instance stream holds so far.
-TYPES: Final = (CONVERSATION_CREATED, CONVERSATION_DELETED, GRANT_REVOKED, CHAT_TURN_COMPLETED)
-#: The ``data`` keys of a chat's turn event.
-_CHAT_TURN_DATA: Final = frozenset({"chat", "turn", "result"})
+TYPES: Final = (
+    CONVERSATION_CREATED,
+    CONVERSATION_DELETED,
+    GRANT_REVOKED,
+    CHAT_TURN_COMPLETED,
+    CHAT_CREATED,
+    CHAT_UPDATED,
+    CHAT_CLOSED,
+    CHAT_TURN_STARTED,
+)
+#: The ``data`` keys of each chat event.
+_CHAT_DATA: Final = {
+    CHAT_TURN_COMPLETED: frozenset({"chat", "turn", "result"}),
+    CHAT_CREATED: frozenset({"chat", "status"}),
+    CHAT_UPDATED: frozenset({"chat", "changed", "status"}),
+    CHAT_CLOSED: frozenset({"chat"}),
+    CHAT_TURN_STARTED: frozenset({"chat", "turn"}),
+}
 
 #: A grant's id as local authorization makes it: ``grt_`` and ``token_urlsafe(12)``.
 _GRANT_ID: Final = re.compile(r"grt_[A-Za-z0-9_-]{16}")
@@ -165,23 +187,33 @@ def _checked(raw: Any, after: int) -> dict[str, Any]:
         and raw["response"] is None
         and _is_int(raw["created_at"])
         and isinstance(data, dict)
-        and (raw["type"] != CHAT_TURN_COMPLETED or _chat_turn_data(conversation, data))
+        and (raw["type"] not in _CHAT_DATA or _chat_data(raw["type"], conversation, data))
     ):
         raise ValueError("event has a wrong value")
     return raw
 
 
-def _chat_turn_data(conversation: Any, data: dict[str, Any]) -> bool:
-    """Whether a ``chat.turn.completed`` line holds what it may: no conversation, and
-    a ``chat_`` id, an integer turn and a result word."""
-    return (
-        conversation is None
-        and set(data) == _CHAT_TURN_DATA
-        and isinstance(data["chat"], str)
-        and data["chat"].startswith("chat_")
-        and _is_int(data["turn"])
-        and isinstance(data["result"], str)
-    )
+def _chat_data(kind: str, conversation: Any, data: dict[str, Any]) -> bool:
+    """Whether a chat event's line holds what it may: no conversation, a ``chat_`` id,
+    and for its type an integer turn, a result word, or the changed field names and a
+    status word."""
+    if conversation is not None or set(data) != _CHAT_DATA[kind]:
+        return False
+    if not (isinstance(data["chat"], str) and data["chat"].startswith("chat_")):
+        return False
+    if "turn" in data and not _is_int(data["turn"]):
+        return False
+    if "result" in data and not isinstance(data["result"], str):
+        return False
+    if "status" in data and not isinstance(data["status"], str):
+        return False
+    if "changed" in data:
+        changed = data["changed"]
+        if not (
+            isinstance(changed, list) and changed and all(isinstance(name, str) for name in changed)
+        ):
+            return False
+    return True
 
 
 @dataclass
@@ -381,7 +413,11 @@ def gateway_instance_log() -> InstanceLog:
 
 
 __all__ = [
+    "CHAT_CLOSED",
+    "CHAT_CREATED",
     "CHAT_TURN_COMPLETED",
+    "CHAT_TURN_STARTED",
+    "CHAT_UPDATED",
     "CONVERSATION_CREATED",
     "CONVERSATION_DELETED",
     "GRANT_REVOKED",
