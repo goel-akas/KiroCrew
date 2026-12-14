@@ -91,10 +91,11 @@ PAUSED_BY_USER = "user"
 #: The ``pause.by`` of an installed App's grant while the App is turned off. Only
 #: turning the App on again resumes it (:mod:`local_authorization_installed`).
 PAUSED_BY_APP_OFF = "app_off"
-#: A grant's ``kind``. Only :mod:`local_authorization_installed` writes
-#: :data:`KIND_INSTALLED`; a record without the key is a grant local authorization made.
+#: A grant's ``kind``: :mod:`local_authorization_installed` and :mod:`local_authorization_entry`
+#: write the last two; a record without the key is a grant local authorization made.
 KIND_LOCAL = "local"
 KIND_INSTALLED = "installed"
+KIND_ENTRY = "entry"
 #: The scopes that need no entitlement. Local authorization gives these and, only with
 #: their entitlement, those in :data:`ENTITLED_SCOPES`.
 SCOPES: tuple[str, ...] = (
@@ -314,13 +315,10 @@ def _digest(secret: str) -> str:
 
 
 def _revoke(grant: dict[str, Any], now: float | None = None) -> None:
-    """Reduce *grant* to what keeps refusing it until its absolute expiry.
-
-    An installed App's grant has no expiry of its own, so its record is kept only until
-    the last access token it issued has run out, when *now* is given.
-    """
+    """Reduce *grant* to what keeps refusing it until its absolute expiry; given *now*, an
+    installed App's or entry grant's record (no refresh token) only until its last token ends."""
     expires_at = grant["expires_at"]
-    if grant.get("kind") == KIND_INSTALLED and now is not None:
+    if _kind(grant) != KIND_LOCAL and now is not None:
         expires_at = min(expires_at, now + ACCESS_TTL_SECS)
     grant.clear()
     grant.update(status="revoked", expires_at=expires_at)
@@ -377,6 +375,11 @@ def _effective_scopes(grant: Mapping[str, Any]) -> list[str]:
     except Exception:  # noqa: BLE001 - unreadable live approval grants nothing
         return []
     return [scope for scope in stored if scope in approved]
+
+
+def _kind(grant: Mapping[str, Any]) -> str:
+    """*grant*'s kind as the gateway wrote it; anything else is :data:`KIND_LOCAL`."""
+    return kind if (kind := grant.get("kind")) in (KIND_INSTALLED, KIND_ENTRY) else KIND_LOCAL
 
 
 def _live(grant: Any) -> TypeGuard[dict[str, Any]]:
@@ -518,8 +521,8 @@ def _grant_view(grant_id: str, grant: Mapping[str, Any]) -> dict[str, Any]:
     installed = grant.get("kind") == KIND_INSTALLED
     return {
         "grant_id": grant_id,
-        # Only the gateway writes ``installed``; any other record is local authorization's.
-        "kind": KIND_INSTALLED if installed else KIND_LOCAL,
+        # Only the gateway writes ``installed`` and ``entry``; any other record is local's.
+        "kind": _kind(grant),
         "namespace": grant["namespace"],
         "client_id": grant["client_id"],
         "client_name": grant["client_name"],
@@ -1356,12 +1359,12 @@ class LocalAuthorization:
             # A paused grant refreshes too: refusing would make the app drop its token,
             # and a resume would then find an app with none. Its new access token is
             # refused on every route but its own grant's while the pause lasts.
-            # An installed App's grant is never given a refresh token, so none refreshes it.
+            # Installed and entry grants are never given a refresh token, so none refreshes.
             if (
                 parts is not None
                 and grant is not None
                 and _live(grant)
-                and grant.get("kind") != KIND_INSTALLED
+                and _kind(grant) == KIND_LOCAL
             ):
                 grant_id, rotation = parts
                 if rotation < grant["refresh_n"]:
@@ -1524,7 +1527,7 @@ class LocalAuthorization:
                 # Both must hold it: an owner who took one back refuses the next request.
                 entitlements=frozenset(_entitlements(claims.get("ent")))
                 & frozenset(_entitlements(grant.get("entitlements"))),
-                kind=KIND_INSTALLED if installed else KIND_LOCAL,
+                kind=_kind(grant),
                 app=str(grant.get("app", "")) if installed else "",
             )
         except (OSError, ValueError, KeyError, TypeError):
@@ -1581,6 +1584,7 @@ __all__ = [
     "EntitlementsNotHeld",
     "EntitlementsNotRequested",
     "InstalledGrantField",
+    "KIND_ENTRY",
     "KIND_INSTALLED",
     "KIND_LOCAL",
     "LocalAuthorization",
