@@ -795,3 +795,96 @@ class TestSteerEndsWait:
 
         assert "end_wait" not in reply
         assert slot._wait_state is not None
+
+
+class TestQueuedEntryEndsWait:
+    """A queued entry reaches the agent only once its turn ends, and a sleeping
+    turn cannot end, so a tab would sleep through its own build notice."""
+
+    @staticmethod
+    def _start(slot: _ChatSlot, wait_id: str = "w1") -> tuple[DashboardState, dict]:
+        state = _mock_state(slot)
+        first = _ping(state, {"wait_id": wait_id, "seconds": 900, "remaining": 900})
+        return state, first
+
+    def test_an_entry_queued_mid_sleep_ends_it(self):
+        slot = _ChatSlot(SLOT)
+        state, first = self._start(slot)
+        assert "end_wait" not in first
+
+        slot.queue_append("[farm build finished] DONE", kind="cron_notification")
+        reply = _ping(state, {"wait_id": "w1", "seconds": 900, "remaining": 895})
+
+        assert reply["end_wait"] == "w1"
+        assert reply["end_wait_reason"] == "queued"
+        assert slot._wait_state is None
+
+    def test_an_entry_queued_before_the_sleep_ends_it(self):
+        """The notice can land before the wait's first ping."""
+        slot = _ChatSlot(SLOT)
+        slot.queue_append("[farm build finished] DONE", kind="cron_notification")
+
+        _, first = self._start(slot)
+
+        assert first["end_wait"] == "w1"
+        assert first["end_wait_reason"] == "queued"
+
+    def test_one_entry_ends_only_one_sleep(self):
+        """A repeated `wait` must sleep, not return instantly."""
+        slot = _ChatSlot(SLOT)
+        slot.queue_append("notice")
+        _, first = self._start(slot, "w1")
+        state, second = self._start(slot, "w2")
+        later = _ping(state, {"wait_id": "w2", "seconds": 900, "remaining": 895})
+
+        assert first["end_wait"] == "w1"
+        assert "end_wait" not in second
+        assert "end_wait" not in later
+        assert slot._wait_state["wait_id"] == "w2"
+
+    def test_a_second_entry_ends_the_next_sleep(self):
+        slot = _ChatSlot(SLOT)
+        slot.queue_append("first notice")
+        self._start(slot, "w1")
+        state, _ = self._start(slot, "w2")
+
+        slot.queue_append("second notice")
+        reply = _ping(state, {"wait_id": "w2", "seconds": 900, "remaining": 895})
+
+        assert reply["end_wait"] == "w2"
+        assert reply["end_wait_reason"] == "queued"
+
+    def test_an_empty_queue_sleeps_normally(self):
+        slot = _ChatSlot(SLOT)
+        state, first = self._start(slot)
+        reply = _ping(state, {"wait_id": "w1", "seconds": 900, "remaining": 895})
+
+        assert "end_wait" not in first
+        assert "end_wait" not in reply
+        assert slot._wait_state is not None
+
+    def test_a_button_end_does_not_claim_a_queued_reason(self):
+        """An End-wait click still reads as the user's when an entry is queued."""
+        slot = _ChatSlot(SLOT)
+        state, _ = self._start(slot)
+        slot._end_wait_request = "w1"
+        slot.queue_append("notice")
+
+        reply = _ping(state, {"wait_id": "w1", "seconds": 900, "remaining": 895})
+
+        assert reply["end_wait"] == "w1"
+        assert "end_wait_reason" not in reply
+        assert slot._wait_queue_seen == frozenset()
+
+    def test_a_contested_slot_is_not_ended_by_a_queued_entry(self):
+        slot = _ChatSlot(SLOT)
+        state = _mock_state(slot)
+        clk = _Clock()
+        with patch.object(sessions_mod, "time", clk):
+            _ping(state, {"wait_id": "w1", "seconds": 600, "remaining": 600})
+            _ping(state, {"wait_id": "w2", "seconds": 600, "remaining": 600})
+            slot.queue_append("notice")
+            reply = _ping(state, {"wait_id": "w1", "seconds": 600, "remaining": 595})
+
+        assert slot._wait_contested is True
+        assert "end_wait" not in reply
