@@ -532,14 +532,21 @@ def test_an_unloaded_store_reads_as_no_code_channel(tmp_path, monkeypatch):
     assert cce.code_channel_binding_of(state, slot) is None
 
 
-@pytest.mark.parametrize("shared", [True, None], ids=["slack-connect", "unknown"])
-def test_a_shared_or_unconfirmed_channel_is_refused(tmp_path, monkeypatch, shared):
+@pytest.mark.parametrize(
+    ("shared", "why"),
+    [
+        (True, "shared with another organisation (Slack Connect)"),
+        (None, "shared with another organisation is not freshly on record"),
+    ],
+    ids=["slack-connect", "unknown"],
+)
+def test_a_shared_or_unconfirmed_channel_is_refused(tmp_path, monkeypatch, shared, why):
     state = _state(tmp_path, monkeypatch)
     slot, _ = _channel(state, tmp_path, shared=shared)
     _owner_turn(slot)
     exc = _refused_create(state, slot)
     assert exc.code == "mirrored_caller"
-    assert "shared outside this workspace" in exc.message
+    assert why in exc.message
 
 
 def test_a_turn_carrying_a_non_owners_text_is_refused(tmp_path, monkeypatch):
@@ -679,14 +686,106 @@ def test_a_worker_cannot_dispatch_depth_two(tmp_path, monkeypatch, ledger_routes
 # ── the audience reading ─────────────────────────────────────────────────
 
 
+#: A channel shared only between workspaces of one Enterprise org, as Slack answers it.
+_ORG_ONLY = {
+    "is_shared": True,
+    "is_org_shared": True,
+    "is_ext_shared": False,
+    "is_pending_ext_shared": False,
+    "is_archived": False,
+}
+
+
 def test_share_flags_parse_fail_closed():
     base = {"properties": {"record_channel": {"record_type": "agent_channel"}}}
     assert parse_channel_info(CHANNEL, {**base, "is_ext_shared": True}).shared is True
     assert parse_channel_info(CHANNEL, {**base, "is_pending_ext_shared": True}).shared is True
-    assert parse_channel_info(CHANNEL, {**base, "is_org_shared": True}).shared is True
+    assert parse_channel_info(CHANNEL, {**base, "is_ext_ws_shared": True}).shared is True
+    assert parse_channel_info(CHANNEL, {**_ORG_ONLY, "is_ext_shared": True}).shared is True
+    assert parse_channel_info(CHANNEL, {**_ORG_ONLY, "is_pending_ext_shared": True}).shared is True
+    # Only inside this Enterprise org: not shared with another organisation.
+    assert parse_channel_info(CHANNEL, {**base, **_ORG_ONLY}).shared is False
+    # An org share whose outside flags are not both reported unset cannot be told apart.
+    assert parse_channel_info(CHANNEL, {**base, "is_org_shared": True}).shared is None
+    no_pending = {k: v for k, v in _ORG_ONLY.items() if k != "is_pending_ext_shared"}
+    assert parse_channel_info(CHANNEL, no_pending).shared is None
+    no_ext = {k: v for k, v in _ORG_ONLY.items() if k != "is_ext_shared"}
+    assert parse_channel_info(CHANNEL, no_ext).shared is None
+    assert parse_channel_info(CHANNEL, {"is_shared": True, "is_ext_shared": False}).shared is None
     internal = {**base, "is_ext_shared": False, "is_shared": False}
     assert parse_channel_info(CHANNEL, internal).shared is False
     assert parse_channel_info(CHANNEL, base).shared is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "why"),
+    [
+        (_ORG_ONLY, ""),
+        ({**_ORG_ONLY, "is_ext_shared": True}, "(Slack Connect)"),
+        ({**_ORG_ONLY, "is_org_shared": False, "is_ext_shared": True}, "(Slack Connect)"),
+        ({**_ORG_ONLY, "is_pending_ext_shared": True}, "(Slack Connect)"),
+        ({"is_shared": True, "is_archived": False}, "not freshly on record"),
+        ({"is_archived": False}, "not freshly on record"),
+        ({**_ORG_ONLY, "is_archived": True}, "archived"),
+        ({"is_shared": False, "is_ext_shared": False, "is_archived": False}, ""),
+    ],
+    ids=[
+        "org-only",
+        "connect-and-org",
+        "connect",
+        "connect-pending",
+        "umbrella-flag-only",
+        "no-flags",
+        "org-archived",
+        "not-shared",
+    ],
+)
+def test_the_exemption_admits_an_org_share_and_refuses_an_outside_or_unknown_one(raw, why):
+    audience.note_channel_info(parse_channel_info(CHANNEL, raw))
+    binding = Binding(channel_id=CHANNEL, team_id=TEAM, session_key="s", anchor_ts=ANCHOR)
+    got = cce._channel_state_refusal(binding)
+    assert got == "" if not why else why in got
+    assert "Slack Connect" not in got or raw.get("is_ext_shared") or raw.get("is_pending_ext_shared")
+
+
+def test_a_failed_lookup_drops_an_earlier_org_shared_reading():
+    from kiro_crew.slack.code_channels import recognition
+    from kiro_crew.slack.code_channels.models import CodeChannelApiError
+
+    audience.note_channel_info(parse_channel_info(CHANNEL, _ORG_ONLY))
+    assert audience.channel_shared(CHANNEL) is False
+
+    class _Failing:
+        async def channel_info(self, channel_id):
+            raise CodeChannelApiError("conversations.info", "ratelimited")
+
+    asyncio.run(recognition.classify_channel(_Failing(), CHANNEL, "U0BOT"))
+    binding = Binding(channel_id=CHANNEL, team_id=TEAM, session_key="s", anchor_ts=ANCHOR)
+    assert "not freshly on record" in cce._channel_state_refusal(binding)
+
+
+@pytest.mark.parametrize(
+    ("room", "private", "why"),
+    [
+        ("private", True, ""),
+        ("public", False, "public channels are off"),
+    ],
+    ids=["org-private", "org-public-opt-in-off"],
+)
+def test_an_org_shared_conductor_thread_is_judged_as_its_room(monkeypatch, room, private, why):
+    from kiro_crew.slack.code_channels.store import ROOM_PRIVATE, ROOM_PUBLIC
+
+    audience.note_channel_info(parse_channel_info(CHANNEL, {**_ORG_ONLY, "is_private": private}))
+    binding = Binding(
+        channel_id=CHANNEL,
+        team_id=TEAM,
+        session_key="s",
+        anchor_ts=ANCHOR,
+        thread=True,
+        room=ROOM_PRIVATE if room == "private" else ROOM_PUBLIC,
+    )
+    got = cce._channel_state_refusal(binding)
+    assert got == "" if not why else why in got
 
 
 def test_an_answer_without_share_flags_forgets_an_earlier_reading():
