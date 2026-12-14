@@ -11,7 +11,7 @@ gateway serves today. A planned operation enters the client when the spec marks 
 | `typescript/` | `@aws/kiro-crew`, the TypeScript client (preview, not published) |
 | `typescript/src/generated/` | Types and one function per operation. Generated |
 | `typescript/src/index.ts` | The hand-written part: address, Bearer credential, `Crew-API-Version`, typed errors, streaming |
-| `../kirocrew-client-py/kirocrew_client/` | The Python client (preview, not published) in the `kirocrew-client` package, beside its App Kit client |
+| `../kirocrew-client-py/kirocrew_client/` | The Python client (preview) in the `kirocrew-client` package on PyPI, beside its App Kit client |
 | `../kirocrew-client-py/kirocrew_client/_generated/` | Pydantic models and one function per operation, sync and async. Generated |
 | `tools/` | `build_spec.py` (bundles the spec), the pinned generators, `gen_python_ops.py`, `regenerate.sh` |
 

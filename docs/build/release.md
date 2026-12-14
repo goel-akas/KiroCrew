@@ -354,6 +354,7 @@ concurrency group, and their version derivation.
 | `publish-docker.yml` | reusable publish | Multi-arch (`linux/amd64,linux/arm64`) image built from the same wheel, pushed to `ghcr.io/<owner>/kirocrew`. A stable release also moves `:insider` when the insider guard advances. |
 | `publish-installer.yml` | independent publish | Publishes `cli.sh` to the distribution bucket root. Triggered by a push to `main` touching `cli.sh` (path-filtered), plus manual dispatch. **Not** part of a channel release. |
 | `publish-helm.yml` | independent publish | Packages `deploy/helm/kiro-crew` and pushes it to `oci://ghcr.io/<owner>/charts/kiro-crew` under its own `Chart.yaml` version, attests the digest and checks an anonymous pull. Manual dispatch from `main`, or a GitHub Release a person publishes. A chart version already in the registry is never pushed again. **Not** part of a channel release: the chart is versioned separately and pins its Kiro Crew image by digest. |
+| `publish-client-py.yml` | independent publish | Builds `packages/kirocrew-client-py` and uploads it to PyPI as `kirocrew-client` with Trusted Publishing (`pypi` environment, no stored token). Triggered by a pushed `kirocrew-client-v<version>` tag that matches the package's `pyproject.toml` version, plus manual dispatch on such a tag. **Not** part of a channel release. |
 
 Release-adjacent, deliberately outside the release path:
 
@@ -602,10 +603,10 @@ Windows is carved out here exactly as it is on the page -- absent from both
 `needs` and the condition, since a soft-failed result reports `success` regardless
 and this job downloads no artifacts to race.
 
-### There is no PyPI publish
+### The `kirocrew` CLI is not on PyPI
 
-Nothing in the repository publishes to PyPI, and `pip install kirocrew` from
-PyPI is not a supported path. `publish-cli.yml` builds a **private static PEP 503
+Nothing in the repository publishes `kirocrew` to PyPI, and `pip install
+kirocrew` from PyPI is not a supported path. `publish-cli.yml` builds a **private static PEP 503
 index** per channel under `feed/<channel>/simple/`. The channel index carries
 only `kirocrew`, so an install still needs PyPI for the dependencies, and a
 different project named `kirocrew` is on PyPI. pip pools candidates across every
@@ -644,6 +645,17 @@ tag runs the workflow from its own commit. A release branch whose merge still ke
 only bare links would publish a page holding just its own link and drop the
 channel's whole version history. So a release branch cut before links carried
 attributes takes the attribute-keeping merge pattern before its next tag.
+
+### The `kirocrew-client` package is on PyPI
+
+The standalone Python client in `packages/kirocrew-client-py/` is the one
+package this repository publishes to PyPI, as `kirocrew-client`.
+`publish-client-py.yml` runs on a pushed `kirocrew-client-v<version>` tag, and
+fails unless the tag version equals the `version` in
+`packages/kirocrew-client-py/pyproject.toml`. It builds the sdist and the
+wheel, runs `twine check --strict`, and uploads them with PyPI Trusted
+Publishing from the `pypi` environment. No API token is stored. A
+`workflow_dispatch` run on the same tag retries a failed upload.
 
 ### Platform wheels carry the KAS engine
 

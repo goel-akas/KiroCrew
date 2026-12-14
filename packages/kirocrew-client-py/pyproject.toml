@@ -8,6 +8,7 @@ name = "kirocrew-client"
 # preview with no compatibility promise.
 version = "1.0.0a0"
 description = "Python clients for a Kiro Crew gateway: the Crew API (preview) and the App Kit client"
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "aiohttp>=3.9",
